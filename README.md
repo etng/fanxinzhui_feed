@@ -134,6 +134,8 @@ a PATH that contains your node and `/usr/local/bin`, and logs to
 ```
 
 ## changelog
+* 2026-12-22 rewrite the updater against the site's JSON API (`/api/v1/latest`): each update carries its resource metadata plus every download link/password, so no per-drama HTML page is crawled anymore
+* 2026-11-28 fix transfer output parsing for BaiduPCS-Go v4.0.2 (`转存到网盘成功`): the old pattern only matched `转存成功`, so every run reported the successful transfer as a failure, never recorded state, and never downloaded
 * 2026-11-23 add `tools/push-to-nas.sh` (ssh `cat`/`tar` + size check) for NAS boxes that chroot sftp and ship a broken rsync
 * 2026-11-23 named post-download actions keyed by action name (rsync/notify/...), launchd installer for macOS scheduling
 * 2026-11-23 `tools/subscribe.js` takes named YAML rules from `~/.config/fanxinzhui.yaml` (keywords, destination, since/last N) instead of only CLI flags

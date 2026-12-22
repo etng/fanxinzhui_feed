@@ -649,7 +649,9 @@ async function main() {
             const args = ['transfer', job.share.link];
             if (job.share.pwd && !/[?&]pwd=/.test(job.share.link)) args.push(job.share.pwd);
             const res = await pcs(args);
-            const saved = firstMatch(res.out, /转存成功,\s*保存了(.+?)到当前目录/);
+            // v4.0.2 prints "分享链接转存到网盘成功, 保存了X到当前目录";
+            // older builds printed "转存成功, ...". Accept both.
+            const saved = firstMatch(res.out, /转存(?:到网盘)?成功,\s*保存了(.+?)到当前目录/);
             if (!saved) {
               throw new Error('transfer failed: ' + res.out.trim().split('\n').filter(Boolean).pop());
             }
