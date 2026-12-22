@@ -35,6 +35,7 @@ rules come from ${DEFAULT_CONFIG} (or --config), e.g.:
     - name: 绑架游戏
       include: ['绑架游戏']
       local_dir: ~/Downloads/绑架游戏
+      nas_dir: /volume3/incoming/绑架游戏  # skip entries already synced here
       actions:                       # run once per entry, after the download
         rsync: rsync -a "{file}" nas:/volume1/anime/
         notify: ~/bin/notify-tg "{title}" "{file}"
@@ -335,6 +336,28 @@ function normalizeRule(raw, defaults, index, source) {
   const limit = limitRaw == null || limitRaw === '' ? 0 : parseInt(limitRaw, 10);
   if (isNaN(limit) || limit < 0) die(`rule "${name}": limit must be a non-negative integer`);
 
+  const nasRaw = raw.nas_dir != null ? raw.nas_dir : defaults.nas_dir;
+  let nas = null;
+  if (nasRaw != null && String(nasRaw).trim() !== '') {
+    let host =
+      raw.nas_host != null
+        ? raw.nas_host
+        : defaults.nas_host != null
+          ? defaults.nas_host
+          : process.env.NAS_HOST || 'nas166';
+    let dir = String(nasRaw).trim();
+    const hostPath = dir.match(/^([A-Za-z0-9_.-]+):(\/.*)$/);
+    if (hostPath) {
+      host = hostPath[1];
+      dir = hostPath[2];
+    } else if (!dir.startsWith('/')) {
+      die(`rule "${name}": nas_dir must be an absolute path or host:/path`);
+    }
+    dir = dir.replace(/\/+/g, '/');
+    if (dir.length > 1) dir = dir.replace(/\/$/, '');
+    nas = { host: String(host), dir };
+  }
+
   return {
     name,
     source,
@@ -346,6 +369,7 @@ function normalizeRule(raw, defaults, index, source) {
     since: parseSince(raw.since != null ? raw.since : defaults.since, `rule "${name}" since`),
     limit,
     download: raw.download != null ? !!raw.download : defaults.download != null ? !!defaults.download : true,
+    nas,
     actions: mergeActions(
       normalizeActions(defaults.actions, 'defaults.actions'),
       normalizeActions(raw.actions, `rule "${name}" actions`)
@@ -479,6 +503,129 @@ function acquireLock(file) {
   }
 }
 
+/* --------------------------------- NAS ----------------------------------- */
+
+function shellQuote(value) {
+  return "'" + String(value).replace(/'/g, "'\\''") + "'";
+}
+
+function runSsh(host, command) {
+  return new Promise((resolve) => {
+    const child = spawn('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', host, command], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGTERM');
+      } catch (e) {}
+    }, 20000);
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (out += d));
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ code: -1, out: String(err.message) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code: code == null ? -1 : code, out: stripAnsi(out) });
+    });
+  });
+}
+
+async function listNasDir(nas) {
+  const res = await runSsh(nas.host, 'ls -1A -- ' + shellQuote(nas.dir));
+  if (res.code !== 0) {
+    const tail = res.out.trim().split('\n').filter(Boolean).pop() || 'exit ' + res.code;
+    log(`warning: cannot list NAS dir ${nas.host}:${nas.dir}: ${tail}`);
+    return null;
+  }
+  return res.out
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('.'));
+}
+
+function normalizeFileName(value) {
+  return String(value).toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function parseEpisode(text) {
+  const s = String(text || '');
+  let m = s.match(/S(\d+)\s*E(\d+)/i);
+  if (m) return { season: parseInt(m[1], 10), episode: parseInt(m[2], 10) };
+  m = s.match(/\bEp?\.?\s*(\d+)\b/i) || s.match(/第\s*(\d+)\s*[集话話]/);
+  if (m) return { season: null, episode: parseInt(m[1], 10) };
+  return null;
+}
+
+function episodeTag(title) {
+  const text = String(title || '');
+  const m = text.match(/\bS\d+\s*E\d+\b/i) || text.match(/\bEp?\.?\s*\d+\b/i);
+  return m ? normalizeFileName(m[0]) : '';
+}
+
+function matchNasFile(files, item, known) {
+  if (!files || files.length === 0) return '';
+  if (known && known.remotePath) {
+    const base = path.posix.basename(known.remotePath);
+    const exact = files.find((f) => f === base);
+    if (exact) return exact;
+  }
+  const tag = episodeTag(item.title);
+  if (tag) {
+    const byTag = files.find((f) => normalizeFileName(f).includes(tag));
+    if (byTag) return byTag;
+  }
+  const wanted = parseEpisode(item.title);
+  if (!wanted) return '';
+  return (
+    files.find((f) => {
+      const got = parseEpisode(f);
+      if (!got || got.episode !== wanted.episode) return false;
+      if (got.season != null && wanted.season != null && got.season !== wanted.season) {
+        return false;
+      }
+      return true;
+    }) || ''
+  );
+}
+
+function markNasDone(state, statePath, key, rule, item, share, known, nasFile) {
+  const now = new Date().toISOString();
+  const entry = known || state.items[key] || {};
+  state.items[key] = {
+    ...entry,
+    rule: rule.name,
+    title: item.title,
+    link: share.link,
+    pwd: share.pwd,
+    localDir: rule.localDir,
+    status: 'done',
+    nasFile,
+    at: entry.at || now,
+    downloadedAt: entry.downloadedAt || now,
+  };
+  if (rule.download) {
+    for (const action of rule.actions) {
+      const ak = actionKey(item, share, action.name);
+      if (!state.actions[ak]) {
+        state.actions[ak] = {
+          action: action.name,
+          rule: rule.name,
+          title: item.title,
+          link: share.link,
+          exit: 0,
+          at: now,
+          ms: 0,
+          skipped: 'already on NAS',
+        };
+      }
+    }
+  }
+  saveState(statePath, state);
+}
+
 /* ---------------------------- BaiduPCS-Go -------------------------------- */
 
 function run(bin, args, verbose) {
@@ -572,6 +719,7 @@ async function main() {
     const jobs = [];
     for (const rule of rules) {
       let matched = 0;
+      const nasFiles = rule.download && rule.nas ? await listNasDir(rule.nas) : null;
       for (const item of items) {
         if (claimed.has(item.id)) continue;
         if (rule.since && !(itemDate(item) >= rule.since)) continue;
@@ -581,7 +729,8 @@ async function main() {
         for (const share of extractShares(item.content_html || '')) {
           const key = rule.name + '|' + item.id + '|' + share.link;
           let known = state.items[key];
-          if (known && known.localDir && known.localDir !== rule.localDir) {
+          const destinationChanged = !!(known && known.localDir && known.localDir !== rule.localDir);
+          if (destinationChanged) {
             // destination changed: keep the transfer, redo the download
             known = { ...known, status: 'transferred', localDir: rule.localDir };
           }
@@ -594,6 +743,16 @@ async function main() {
             // downloaded before, only the post-download actions are missing
             jobs.push({ rule, key, item, share, known, actions: pendingActions, onlyActions: true });
             continue;
+          }
+          if (nasFiles && !destinationChanged) {
+            const nasHit = matchNasFile(nasFiles, item, known);
+            if (nasHit) {
+              log(`[${rule.name}] already on NAS: ${nasHit} — skipping ${item.title}`);
+              if (!opts.dryRun) {
+                markNasDone(state, opts.state, key, rule, item, share, known, nasHit);
+              }
+              continue;
+            }
           }
           jobs.push({ rule, key, item, share, known, actions: pendingActions });
         }

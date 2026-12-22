@@ -40,7 +40,15 @@ rules:
 
 - rule fields: `name`, `include` (alias `keywords`/`match`), `exclude`,
   `local_dir` (alias `download_to`), `remote_dir` (alias `save_dir`), `since`,
-  `limit`, `download`, `all`; `defaults` supplies whatever a rule leaves out.
+  `limit`, `download`, `all`, `nas_dir`, `nas_host`; `defaults` supplies
+  whatever a rule leaves out.
+- `nas_dir` points at the directory on the NAS where the finished files live
+  (`/volume3/...`, or `host:/path`; host defaults to `nas_host` / `NAS_HOST` /
+  `nas166`). Before a new or half-finished entry is transferred/downloaded,
+  the script lists that directory and skips entries whose remote filename or
+  episode tag (e.g. `S25E05`) is already there, recording the entry and its
+  actions as done. Deleting the local staging copy or a feed-id change no
+  longer causes a re-download; changing `local_dir` still does.
 - the first matching rule wins, so an entry is transferred/downloaded once.
 - `since` compares against the feed's `date_modified` (YAML date or any
   `Date`-parseable string).
@@ -134,6 +142,7 @@ a PATH that contains your node and `/usr/local/bin`, and logs to
 ```
 
 ## changelog
+* 2026-12-22 `subscribe.js`: check the rule's `nas_dir` listing before transfer/download so files already on the NAS (e.g. after the local copy was deleted) are not downloaded again, and their actions are recorded as skipped
 * 2026-12-22 rewrite the updater against the site's JSON API (`/api/v1/latest`): each update carries its resource metadata plus every download link/password, so no per-drama HTML page is crawled anymore
 * 2026-11-28 fix transfer output parsing for BaiduPCS-Go v4.0.2 (`转存到网盘成功`): the old pattern only matched `转存成功`, so every run reported the successful transfer as a failure, never recorded state, and never downloaded
 * 2026-11-23 add `tools/push-to-nas.sh` (ssh `cat`/`tar` + size check) for NAS boxes that chroot sftp and ship a broken rsync
