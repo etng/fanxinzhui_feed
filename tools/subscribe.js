@@ -559,43 +559,132 @@ function parseEpisode(text) {
   return null;
 }
 
-function episodeTag(title) {
-  const text = String(title || '');
-  const m = text.match(/\bS\d+\s*E\d+\b/i) || text.match(/\bEp?\.?\s*\d+\b/i);
-  return m ? normalizeFileName(m[0]) : '';
+function findPriorState(state, rule, share) {
+  let best = null;
+  for (const entry of Object.values(state.items)) {
+    if (!entry || entry.rule !== rule.name || entry.link !== share.link) continue;
+    if (!entry.remotePath && !entry.nasFile) continue;
+    if (!best || String(entry.at || '') > String(best.at || '')) best = entry;
+  }
+  return best;
 }
 
-function matchNasFile(files, item, known) {
-  if (!files || files.length === 0) return '';
-  if (known && known.remotePath) {
-    const base = path.posix.basename(known.remotePath);
-    const exact = files.find((f) => f === base);
-    if (exact) return exact;
+// Site item_name has the Chinese series prefix (e.g. "政盗鲁邦.Political.Lupin..."),
+// while the Baidu share filename drops it ("Political.Lupin...").
+function feedItemName(item) {
+  const raw = item && item._fanxinzhui && item._fanxinzhui.item_name;
+  if (!raw) return '';
+  let base = path.posix.basename(String(raw).trim());
+  const dot = base.indexOf('.');
+  if (dot > 0 && /[^\x00-\x7F]/.test(base.slice(0, dot))) base = base.slice(dot + 1);
+  return base;
+}
+
+// Release version marker, e.g. ZhuixinFanV2.mp4 -> 2, plain file -> 0.
+function releaseVersion(name) {
+  const m = path.posix.basename(String(name || '')).match(/[Vv](\d+)(?=[._\-\s]|$)/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+// Rewrite the episode marker of existing NAS files into the wanted episode.
+// Using files of other episodes yields the canonical name for this site's
+// release; the target episode's own files are skipped so an unrelated source
+// downloaded with its own naming cannot validate itself.
+function templateNasNames(files, wanted) {
+  if (!wanted) return [];
+  const names = new Set();
+  for (const file of files) {
+    const fileEp = parseEpisode(file);
+    if (
+      fileEp &&
+      fileEp.episode === wanted.episode &&
+      (fileEp.season == null || wanted.season == null || fileEp.season === wanted.season)
+    ) {
+      continue;
+    }
+    const m = file.match(/S(\d+)\s*E(\d+)/i);
+    if (m) {
+      if (wanted.season != null && parseInt(m[1], 10) !== wanted.season) continue;
+      const ep = String(wanted.episode).padStart(m[2].length, '0');
+      names.add(file.slice(0, m.index) + 'S' + m[1] + 'E' + ep + file.slice(m.index + m[0].length));
+      continue;
+    }
+    const m2 = file.match(/\b(Ep?\.?)(\s*)(\d+)\b/i);
+    if (m2) {
+      const ep = String(wanted.episode).padStart(m2[3].length, '0');
+      names.add(
+        file.slice(0, m2.index) + m2[1] + m2[2] + ep + file.slice(m2.index + m2[0].length)
+      );
+    }
   }
-  const tag = episodeTag(item.title);
-  if (tag) {
-    const byTag = files.find((f) => normalizeFileName(f).includes(tag));
-    if (byTag) return byTag;
+  return [...names];
+}
+
+function nameSimilarity(a, b) {
+  const x = normalizeFileName(a);
+  const y = normalizeFileName(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  const row = Array.from({ length: y.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= x.length; i++) {
+    let diag = row[0];
+    row[0] = i;
+    for (let j = 1; j <= y.length; j++) {
+      const tmp = row[j];
+      row[j] = Math.min(row[j] + 1, row[j - 1] + 1, diag + (x[i - 1] === y[j - 1] ? 0 : 1));
+      diag = tmp;
+    }
+  }
+  return 1 - row[y.length] / Math.max(x.length, y.length);
+}
+
+function matchNasFile(files, item, known, prior) {
+  if (!files || files.length === 0) return '';
+  const trusted = new Set();
+  const authoritative = feedItemName(item);
+  if (authoritative) {
+    trusted.add(authoritative);
+  } else {
+    for (const entry of [known, prior]) {
+      if (!entry) continue;
+      if (entry.remotePath) trusted.add(path.posix.basename(entry.remotePath));
+      if (entry.nasFile) trusted.add(entry.nasFile);
+    }
   }
   const wanted = parseEpisode(item.title);
-  if (!wanted) return '';
-  return (
-    files.find((f) => {
-      const got = parseEpisode(f);
-      if (!got || got.episode !== wanted.episode) return false;
-      if (got.season != null && wanted.season != null && got.season !== wanted.season) {
-        return false;
+  const templates = trusted.size === 0 ? templateNasNames(files, wanted) : [];
+  for (const name of [...trusted, ...templates]) {
+    if (files.includes(name)) return name;
+  }
+  // A very close variant of the expected filename (casing or punctuation
+  // drift) still counts, if the episode and release version both match. A V2
+  // never matches the plain release, and another source's name does not match.
+  let best = '';
+  let bestScore = 0;
+  for (const file of files) {
+    const got = parseEpisode(file);
+    if (!wanted || !got) continue;
+    if (got.episode !== wanted.episode) continue;
+    if (got.season != null && wanted.season != null && got.season !== wanted.season) continue;
+    for (const name of trusted) {
+      if (releaseVersion(file) !== releaseVersion(name)) continue;
+      const score = nameSimilarity(file, name);
+      if (score >= 0.92 && score > bestScore) {
+        best = file;
+        bestScore = score;
       }
-      return true;
-    }) || ''
-  );
+    }
+  }
+  return best;
 }
 
-function markNasDone(state, statePath, key, rule, item, share, known, nasFile) {
+function markNasDone(state, statePath, key, rule, item, share, known, prior, nasFile) {
   const now = new Date().toISOString();
   const entry = known || state.items[key] || {};
+  const remotePath = entry.remotePath || (prior && prior.remotePath) || undefined;
   state.items[key] = {
     ...entry,
+    ...(remotePath ? { remotePath } : {}),
     rule: rule.name,
     title: item.title,
     link: share.link,
@@ -745,11 +834,12 @@ async function main() {
             continue;
           }
           if (nasFiles && !destinationChanged) {
-            const nasHit = matchNasFile(nasFiles, item, known);
+            const prior = findPriorState(state, rule, share);
+            const nasHit = matchNasFile(nasFiles, item, known, prior);
             if (nasHit) {
               log(`[${rule.name}] already on NAS: ${nasHit} — skipping ${item.title}`);
               if (!opts.dryRun) {
-                markNasDone(state, opts.state, key, rule, item, share, known, nasHit);
+                markNasDone(state, opts.state, key, rule, item, share, known, prior, nasHit);
               }
               continue;
             }

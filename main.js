@@ -136,6 +136,7 @@ function buildFeedItem(item) {
     description,
     image: cover,
     content: img + links + description,
+    item_name: cleanField(item.item_name),
   };
 }
 
@@ -178,6 +179,9 @@ async function main() {
       contributor: [author],
       date: post.date,
       image: post.image,
+      ...(post.item_name
+        ? { extensions: [{ name: "_fanxinzhui", objects: { item_name: post.item_name } }] }
+        : {}),
     });
   });
 

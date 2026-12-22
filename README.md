@@ -45,10 +45,18 @@ rules:
 - `nas_dir` points at the directory on the NAS where the finished files live
   (`/volume3/...`, or `host:/path`; host defaults to `nas_host` / `NAS_HOST` /
   `nas166`). Before a new or half-finished entry is transferred/downloaded,
-  the script lists that directory and skips entries whose remote filename or
-  episode tag (e.g. `S25E05`) is already there, recording the entry and its
-  actions as done. Deleting the local staging copy or a feed-id change no
-  longer causes a re-download; changing `local_dir` still does.
+  the script lists that directory and skips entries whose exact filename (or a
+  very close variant of a filename recorded in state) is already there, or
+  whose canonical filename derived from other episodes of the same release
+  naming scheme (e.g. `Aibou.S25E05...`, `Political.Lupin.Ep09...`) exists.
+  Files from another source with a different naming scheme are ignored, and a
+  version suffix such as `V2` counts as a new release (it never matches the
+  plain file). A skipped entry and its actions are recorded as done, so
+  deleting the local staging copy or a feed-id change no longer causes a
+  re-download; changing `local_dir` still does.
+- the JSON feed carries each entry's exact upstream filename in the custom
+  `_fanxinzhui.item_name` field; `subscribe.js` uses it as the authoritative
+  name for the NAS check (falling back to state when an older feed lacks it).
 - the first matching rule wins, so an entry is transferred/downloaded once.
 - `since` compares against the feed's `date_modified` (YAML date or any
   `Date`-parseable string).
@@ -142,6 +150,7 @@ a PATH that contains your node and `/usr/local/bin`, and logs to
 ```
 
 ## changelog
+* 2026-12-22 JSON feed exposes `_fanxinzhui.item_name`; `subscribe.js` matches NAS files by that exact canonical name (or very high similarity with the same episode and version), ignores other sources' naming, and treats `V2` releases as new
 * 2026-12-22 `subscribe.js`: check the rule's `nas_dir` listing before transfer/download so files already on the NAS (e.g. after the local copy was deleted) are not downloaded again, and their actions are recorded as skipped
 * 2026-12-22 rewrite the updater against the site's JSON API (`/api/v1/latest`): each update carries its resource metadata plus every download link/password, so no per-drama HTML page is crawled anymore
 * 2026-11-28 fix transfer output parsing for BaiduPCS-Go v4.0.2 (`转存到网盘成功`): the old pattern only matched `转存成功`, so every run reported the successful transfer as a failure, never recorded state, and never downloaded
